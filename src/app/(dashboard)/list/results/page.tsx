@@ -13,6 +13,7 @@ import { calculateStudentResultAverages } from "@/lib/resultAverages";
 import {
   getStudentProfileIdsForGroup,
   isStudentGroupValue,
+  studentGroupValues,
   StudentGroupValue,
 } from "@/lib/studentGroups";
 import { Prisma } from "@prisma/client";
@@ -105,6 +106,8 @@ const ResultActions = ({ item, role, compact = false }: { item: ResultList; role
 const ResultListPage = async ({ searchParams }: { searchParams: { [key: string]: string | undefined } }) => {
   const currentUser = await getCurrentUser();
   const role = currentUser?.role;
+  const canViewProgress = role === "admin" || role === "teacher";
+  const showProgress = canViewProgress && searchParams.view === "progress";
   const currentUserId = currentUser?.id;
   const currentStudentProfile = role === "student" && currentUserId ? await prisma.muchacho.findFirst({ where: { OR: [{ id: currentUserId }, ...(currentUser?.email ? [{ email: currentUser.email }] : [])] }, select: { id: true } }) : null;
   const parentStudentIds = role === "parent" && currentUserId ? await getAccessibleStudentProfileIdsForParent(currentUserId) : [];
@@ -143,7 +146,7 @@ const ResultListPage = async ({ searchParams }: { searchParams: { [key: string]:
   if (role === "student") { query.studentId = currentStudentProfile?.id || "__no_student__"; query.assignmentId = { not: null }; query.examId = null; }
   if (role === "parent") query.studentId = { in: parentStudentIds };
 
-  const records = await prisma.result.findMany({
+  const records = showProgress ? [] : await prisma.result.findMany({
     where: query,
     include: {
       student: { select: { id: true, name: true, surname: true, img: true } },
@@ -212,7 +215,7 @@ const ResultListPage = async ({ searchParams }: { searchParams: { [key: string]:
     label: `${student.name} ${student.surname}`,
   }));
   const pendingStudentIds = Array.from(new Set(
-    studentFilter
+    studentFilter && !showProgress
       ? [studentFilter]
       : registeredStudents.map((student) => student.id)
   )).filter(Boolean);
@@ -270,7 +273,7 @@ const ResultListPage = async ({ searchParams }: { searchParams: { [key: string]:
     ? await prisma.assignment.findMany({
         where: {
           startDate: { lte: new Date() },
-          ...(role === "teacher" ? { lesson: { teacherId: currentUserId! } } : {}),
+          ...(role === "teacher" && !showProgress ? { lesson: { teacherId: currentUserId! } } : {}),
         },
         select: {
           id: true,
@@ -280,17 +283,87 @@ const ResultListPage = async ({ searchParams }: { searchParams: { [key: string]:
           audience: true,
           dueDate: true,
           lesson: { select: { teacher: { select: { id: true, name: true, surname: true } } } },
-          submissions: { where: { studentId: { in: studentsWithGroup.map((student) => student.id) } }, select: { studentId: true } },
+          submissions: { where: { studentId: { in: studentsWithGroup.map((student) => student.id) } }, select: { studentId: true, status: true } },
         },
       })
     : [];
+  const appliesToGroup = (assignment: (typeof pendingAssignments)[number], group: StudentGroupValue) => {
+    const leadershipGroup = getLeadershipAwardGroup(assignment.trailAwardId);
+    return leadershipGroup
+      ? leadershipGroup === group
+      : assignment.audience === "all" || leaderGroupById.get(assignment.lesson.teacher.id) === group;
+  };
+
+  if (showProgress) {
+    const groupLabels = Object.entries(studentGroupByName);
+    const groups = role === "admin"
+      ? studentGroupValues
+      : studentGroupValues.filter((group) => group === teacherAccount?.leaderGroup);
+
+    return (
+      <main className="min-w-0 flex-1 bg-[#F4F7FB] p-3 text-[#0F172A] sm:p-6">
+        <header className="mb-4 flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-extrabold">Informe de tareas por grupo</h1>
+            <p className="mt-1 text-sm text-[#64748B]">De mayor a menor cantidad de tareas entregadas. Las devueltas quedan por completar.</p>
+          </div>
+          <Link href={buildHref({ view: undefined })} className="inline-flex min-h-11 items-center rounded-lg border border-[#CBD5E1] bg-white px-3 text-sm font-bold text-[#07569F]">Volver a resultados</Link>
+        </header>
+        {!groups.length && <p className="text-sm text-[#475569]">No tienes un grupo asignado.</p>}
+        {groups.map((group) => {
+          const assignments = pendingAssignments.filter((assignment) => appliesToGroup(assignment, group));
+          const completedByStudent = new Map<string, number>();
+          for (const assignment of assignments) {
+            for (const submission of assignment.submissions) {
+              if (submission.status === "returned") continue;
+              completedByStudent.set(submission.studentId, (completedByStudent.get(submission.studentId) ?? 0) + 1);
+            }
+          }
+          const rows = studentsWithGroup
+            .filter((student) => student.group === group)
+            .map((student) => ({
+              id: student.id,
+              name: `${student.name} ${student.surname}`,
+              completed: completedByStudent.get(student.id) ?? 0,
+            }))
+            .sort((a, b) => b.completed - a.completed || a.name.localeCompare(b.name, "es"));
+
+          return (
+            <section key={group} aria-labelledby={`progress-${group}`} className="border-t border-[#CBD5E1] bg-white p-3 sm:p-5">
+              <h2 id={`progress-${group}`} className="text-base font-extrabold">{groupLabels.find(([, value]) => value === group)?.[0]}</h2>
+              {rows.length ? (
+                <table aria-labelledby={`progress-${group}`} className="mt-2 w-full table-fixed text-left text-sm">
+                  <thead className="text-xs text-[#475569]">
+                    <tr>
+                      <th scope="col" className="w-8 py-2">#</th>
+                      <th scope="col" className="py-2">Muchacho</th>
+                      <th scope="col" className="w-24 py-2 text-right">Entregadas</th>
+                      <th scope="col" className="w-24 py-2 text-right">Por completar</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((row, index) => (
+                      <tr key={row.id} className="border-t border-[#E2E8F0]">
+                        <td className="py-2 tabular-nums">{index + 1}</td>
+                        <th scope="row" className="break-words py-2 font-semibold">{row.name}</th>
+                        <td className="py-2 text-right tabular-nums">{row.completed}</td>
+                        <td className="py-2 text-right tabular-nums">{assignments.length - row.completed}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : <p className="mt-2 text-sm text-[#64748B]">No hay muchachos registrados en este grupo.</p>}
+            </section>
+          );
+        })}
+      </main>
+    );
+  }
+
   const filteredMissingAssignments: MissingAssignmentList[] = studentsWithGroup
     .flatMap((student) => pendingAssignments.flatMap((assignment) => {
-      const leadershipGroup = getLeadershipAwardGroup(assignment.trailAwardId);
       const teacher = assignment.lesson.teacher;
-      const visibleToStudent = leadershipGroup
-        ? leadershipGroup === student.group
-        : assignment.audience === "all" || leaderGroupById.get(teacher.id) === student.group;
+      const visibleToStudent = appliesToGroup(assignment, student.group);
       const alreadySubmitted = assignment.submissions.some((submission) => submission.studentId === student.id);
       if (!visibleToStudent || alreadySubmitted) return [];
       return [{
@@ -343,6 +416,11 @@ const ResultListPage = async ({ searchParams }: { searchParams: { [key: string]:
 
   return <main className="min-h-full flex-1 bg-[#F4F7FB] p-3 text-[#0F172A] sm:p-5 lg:p-6"><section className="overflow-visible rounded-2xl border border-[#E2E8F0] bg-white shadow-[0_8px_24px_rgba(15,23,42,0.06)]">
     <header className="p-4 sm:p-6"><div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between"><div><p className="text-xs font-extrabold uppercase text-[#07569F]">Evaluaciones</p><h1 className="mt-1 text-2xl font-extrabold sm:text-[28px]">{role === "student" ? "Mis resultados" : "Resultados"}</h1><p className="mt-1 text-sm text-[#64748B]">Consulta, filtra y administra las evaluaciones de los muchachos.</p><p className="mt-2 text-sm font-extrabold text-[#07569F]">{filtered.length} {filtered.length === 1 ? "resultado encontrado" : "resultados encontrados"}</p></div></div><div className="mt-5"><ResultsToolbar initialSearch={searchParams.search || ""} initialStatus={statusFilter} initialLeader={leaderFilter} initialStudent={studentFilter} initialFrom={searchParams.from || ""} initialTo={searchParams.to || ""} initialSort={sort} leaders={leaders} students={students} /></div></header>
+    {canViewProgress && (
+      <div className="px-4 pb-4 sm:px-6">
+        <Link href={buildHref({ view: "progress" })} className="inline-flex min-h-11 items-center rounded-lg bg-[#07569F] px-4 text-sm font-bold text-white hover:bg-[#064780] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#07569F]">Informe por grupo</Link>
+      </div>
+    )}
     <div className="grid grid-cols-2 gap-3 border-y border-[#E2E8F0] bg-[#F8FAFC] p-4 sm:p-6 lg:grid-cols-5">{metrics.map((metric) => {
       const content = <><span className={`inline-flex min-h-8 items-center rounded-lg px-2.5 text-lg font-extrabold ${metric.tone}`}>{metric.value}</span><p className="mt-2 text-xs font-bold text-[#64748B] sm:text-sm">{metric.label}</p>{metric.detail && <span className="mt-2 inline-flex text-xs font-bold text-[#07569F]">Ver tareas →</span>}</>;
       return metric.detail ? <Link key={metric.label} href={`${buildHref({ detail: metricDetail === metric.detail ? undefined : metric.detail, page: 1 })}#result-metric-details`} aria-current={metricDetail === metric.detail ? "true" : undefined} className={`rounded-xl border bg-white p-3.5 text-left transition hover:border-[#07569F] hover:shadow-[0_6px_16px_rgba(15,23,42,0.08)] focus:outline-none focus:ring-4 focus:ring-[#07569F]/15 ${metricDetail === metric.detail ? "border-[#07569F] ring-2 ring-[#07569F]/10" : "border-[#E2E8F0]"}`}>{content}</Link> : <div key={metric.label} className="rounded-xl border border-[#E2E8F0] bg-white p-3.5">{content}</div>;
